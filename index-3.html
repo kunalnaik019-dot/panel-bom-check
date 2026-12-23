@@ -1,0 +1,220 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Panel BOM Check - Barcode + OCR</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.0/dist/tesseract.min.js"></script>
+<style>
+:root{color-scheme:light dark;--bg:#e9ecea;--card:#fff;--ink:#17242b;--line:#b9c2c0;--ok:#1668d9;--bad:#c02b1d;--part:#a76800;--bar:#24424f}
+@media(prefers-color-scheme:dark){:root{--bg:#131a1d;--card:#1d272b;--ink:#e4ecea;--line:#3d4b50}}
+body{margin:0;font:15px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+header,main{padding:12px;max-width:800px;margin:auto}header{background:var(--bar);color:#fff}h1{font-size:20px;margin:0 0 8px}
+input,select,button{font:inherit;padding:9px;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--ink);max-width:100%;box-sizing:border-box}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}.row>input,.row>select{flex:1;min-width:130px}
+.it{background:var(--card);border-left:8px solid var(--bad);padding:8px;margin:6px 0;overflow-wrap:anywhere}
+.ok{border-color:var(--ok)}.part{border-color:var(--part)}.bad{border-color:var(--bad)}.sel{outline:3px solid var(--bar)}
+#reader{position:relative}#ar{position:absolute;left:0;top:0;width:100%;pointer-events:none;z-index:2}
+#msg{font-weight:600;padding:8px 0}small{opacity:.75}
+</style></head><body>
+<header><h1>Panel BOM check</h1><div class="row"><input id="job" placeholder="Job no."><input id="panel" placeholder="Panel name"><input id="eng" placeholder="QC engineer"></div></header>
+<main>
+<div class="row"><label>1. Load drawing PDF <input type="file" id="pdf" accept=".pdf"></label></div>
+<div class="row"><label>Or photograph the hardcopy BOM, one page at a time <input type="file" id="photo" accept="image/*"></label></div>
+<div id="review" hidden><small>Compare with the paper. One line each: tag ; material ; make ; part no ; qty. A line starting with = is the feeder. Fix errors and add missed rows.</small>
+<textarea id="draft" rows="12" style="width:100%;box-sizing:border-box;font:inherit"></textarea><div class="row"><button id="accept">Add these lines</button></div></div>
+<div class="row"><select id="feed"></select></div>
+<div style="position:relative"><div id="reader"></div><canvas id="ar" width="0" height="0"></canvas></div>
+<div class="row"><button id="cam">Start camera</button></div>
+<div><small>Dual identification: QR/barcode scanning plus OCR reading of printed part numbers. Select the correct feeder and tap a material before scanning a serial-only code.</small></div>
+<div class="row"><input id="code" placeholder="Scanned or typed code / serial"><button id="use">Verify</button></div>
+<div id="msg" role="status">Load a PDF, pick a feeder, tap a material, then scan it.</div>
+<div id="report"></div>
+<h3>Materials</h3><div id="list"></div>
+<div class="row"><button id="add">Add line</button><button id="csv">Download report</button><button id="reset">Clear all</button></div>
+<h3>Drawing and spec checks</h3><small>Prefilled from TS15991.10. Verify against the latest revision.</small><div id="checks"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id),KEY='panelcheck';
+pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+const CHECKS=['SLD: breaker ratings, poles and CT ratios match panel','GA: feeder positions and dimensions match','Wiring: ferrules and terminals match diagram','Main busbar 2 x 4b x 100 x 5 mm, bare copper','Earth busbar 2b x 50 x 5 mm','IP42, form 4B, base channel 75 mm','Paint RAL 7035, 80–120 microns','Wire grey FRLS: CT 2.5 sqmm, auxiliary 1.5 sqmm','Terminal blocks have 20% spare','Torque marking and earthing continuity','Name plates and danger plates fixed'];
+let S={items:[],checks:{},head:{},wrong:[]},sel=null;
+try{S=JSON.parse(localStorage[KEY])||S}catch(e){}
+const save=()=>{try{localStorage[KEY]=JSON.stringify(S)}catch(e){$('msg').textContent='Could not save on this device. Download the report now.'}};
+const norm=s=>String(s).toUpperCase().replace(/[^A-Z0-9]/g,'');
+const el=(t,txt,cls)=>{const e=document.createElement(t);e.textContent=txt||'';if(cls)e.className=cls;return e};
+const state=i=>i.wrong?'bad':i.units.length>i.qty?'bad':i.units.length==i.qty?(i.partOk?'ok':'part'):i.units.length?'part':'';
+function render(){
+ const f=$('feed').value,names=[...new Set(S.items.map(i=>i.feeder))];
+ $('feed').replaceChildren(...names.map(n=>{const l=S.items.filter(i=>i.feeder==n);return new Option(`${n} (${l.filter(i=>state(i)=='ok').length}/${l.length} done)`,n)}));
+ if(names.includes(f))$('feed').value=f;
+ $('list').replaceChildren(...S.items.filter(i=>i.feeder==$('feed').value).map(i=>{
+  const d=el('div','','it '+state(i)+(i===sel?' sel':''));
+  d.append(el('b',`${i.tag}  ${i.units.length}/${i.qty}`),el('div',i.desc),el('small',`${i.make} | ${i.part}`));
+  if(i.units.length)d.append(el('div','Serials: '+i.units.join(', ')));
+  if(i.wrong)d.append(el('div','Mismatch: '+i.wrong));
+  d.append(el('small',i.partOk?' | Part no. read':' | Part no. not read'));
+  const r=el('div','','row'),b=(t,fn)=>{const x=el('button',t);x.onclick=e=>{e.stopPropagation();fn();save();render()};r.append(x)};
+  b('Tick 1',()=>i.units.push('visual'));
+  b('Part OK',()=>i.partOk=true);
+  b('Undo',()=>{seen.clear();i.partOk=false;i.wrong?i.wrong='':i.units.pop()});
+  b('Mismatch',()=>{i.wrong=prompt('What is wrong? (name, type, tag, qty)')||''});
+  d.append(r);d.onclick=()=>{sel=i;render()};return d}));
+ $('report').replaceChildren(...(S.items.length?Object.entries(report()):[]).map(([k,v])=>{const d=el('details');d.open=k!='Left to check';d.append(el('summary',`${k}: ${v.length}`),...v.map(x=>el('div',x,'it '+(k=='Left to check'?'part':'bad'))));return d}));
+}
+const say=t=>$('msg').textContent=t;
+const key=p=>norm(String(p).split(/[,(]/)[0]);
+const match=c=>{const h=S.items.filter(i=>key(i.part).length>4&&c.includes(key(i.part))),n=Math.max(0,...h.map(i=>key(i.part).length));return h.filter(i=>key(i.part).length==n)};
+function see(words,w,h){
+ const a=$('ar'),g=a.getContext('2d'),f=$('feed').value,here=S.items.filter(i=>i.feeder==f);a.width=w;a.height=h;
+ g.lineWidth=4;g.font='bold 22px sans-serif';
+ const box=(b,col,t)=>{g.strokeStyle=g.fillStyle=col;g.strokeRect(b.x0,b.y0,b.x1-b.x0,b.y1-b.y0);g.fillText(t,b.x0,Math.max(22,b.y0-6))};
+ let changed=false;
+ words.filter(x=>x.confidence>60).forEach(x=>{
+  const c=norm(x.text);if(!c)return;
+  here.forEach(i=>{const tags=i.tag.split(',').map(norm),n=tags.indexOf(c);if(n<0)return;
+   box(x.bbox,'#1668d9',i.tag.split(',')[n].trim());
+   const u='tag '+c;if(tags.length==i.qty&&!i.units.includes(u)&&i.units.length<i.qty){i.units.push(u);changed=true}});
+  const hits=match(c),mine=hits.filter(i=>i.feeder==f);
+  mine.forEach(i=>{box(x.bbox,'#1668d9',i.part);if(!i.partOk){i.partOk=true;changed=true}});
+  if(hits.length&&!mine.length){box(x.bbox,'#e0301e','Not in this feeder');const m=`${hits[0].part} (BOM: ${hits[0].feeder}, ${hits[0].tag}) seen in ${f}. Verify and replace if wrong.`;if(!S.wrong.includes(m)){S.wrong.push(m);changed=true}}
+ });
+ if(changed){navigator.vibrate?.(80);save();render()}
+}
+const seen=new Set();
+let ocrBusy=false;
+const SCAN_FORMATS=[Html5QrcodeSupportedFormats.QR_CODE,Html5QrcodeSupportedFormats.CODE_128,Html5QrcodeSupportedFormats.CODE_39,Html5QrcodeSupportedFormats.EAN_13,Html5QrcodeSupportedFormats.EAN_8,Html5QrcodeSupportedFormats.UPC_A,Html5QrcodeSupportedFormats.UPC_E,Html5QrcodeSupportedFormats.DATA_MATRIX,Html5QrcodeSupportedFormats.PDF_417];
+function verify(raw,label){
+ raw=String(raw).trim();const c=norm(raw),f=$('feed').value;if(!c||!S.items.length)return;
+ const hits=match(c),s=sel&&sel.feeder==f?sel:null,found=hits.filter(i=>i.feeder==f);
+ if(label&&!hits.length)return;
+ if(!label&&S.items.some(i=>i.units.includes(raw)))return say('Already counted: '+raw);
+ let t=found.find(i=>i===s)||found.find(i=>i.units.length<i.qty)||found[0];
+ if(!hits.length&&s)t=s;
+ if(!t){
+  const o=hits[0],m=o?`${o.part} (BOM: ${o.feeder}, ${o.tag}) found in ${f}. Move or replace it.`:`Code not identified in ${f}: ${raw}. Tap its material and scan again.`;
+  if(!S.wrong.includes(m)&&(o||!s))S.wrong.push(m);
+  say(m);
+ }else if(label){
+  if(t.units.length)return;
+  t.units.push('label '+t.part);say(`Matched ${t.tag} by label. Count ${t.units.length}/${t.qty}.`);
+ }else{t.units.push(raw);say(`${hits.length?'Part number matched':'Serial saved, part number not checked'}: ${t.tag} ${t.units.length}/${t.qty}`)}
+ navigator.vibrate?.(80);save();render();
+}
+function report(){
+ const left=[],wrong=[...(S.wrong||[])],fix=(S.wrong||[]).slice();
+ S.items.forEach(i=>{const n=`${i.feeder}, ${i.tag}`,d=i.qty-i.units.length;
+  if(d>0)left.push(`${n}: ${d} of ${i.qty} left (${i.part||i.desc})`);
+  if(d<0){wrong.push(`${n}: ${-d} extra`);fix.push(`${n}: remove ${-d} extra or revise the BOM qty`)}
+  if(i.wrong){wrong.push(`${n}: ${i.wrong}`);fix.push(`${n}: correct to ${i.desc}, part ${i.part}, qty ${i.qty}`)}});
+ CHECKS.forEach(c=>{if(S.checks[c]=='Not OK'){wrong.push(c);fix.push('Rectify and recheck: '+c)}else if(S.checks[c]!='OK')left.push('Check: '+c)});
+ return {'Left to check':left,'Wrong':wrong,'Changes required':fix};
+}
+async function loadPdf(file){
+ $('msg').textContent='Reading BOM…';
+ const doc=await pdfjsLib.getDocument({data:await file.arrayBuffer()}).promise,items=[];let feeder='General';
+ for(let p=1;p<=doc.numPages;p++){
+  const t=(await(await doc.getPage(p)).getTextContent()).items.filter(x=>x.str.trim()).map(x=>({s:x.str.trim(),x:x.transform[4]+x.width/2,l:x.transform[4],y:x.transform[5]}));
+  const door=t.find(x=>x.s=='Door'),q=t.find(x=>x.s=='Qty');
+  if(!door||!q||!t.some(x=>/Part No/.test(x.s)))continue;
+  const k=(q.x-door.x)/1003,at=v=>door.x+(v-277)*k;
+  const rows=t.filter(x=>x.x>at(1263)&&x.y<q.y-3&&/^\d+$/.test(x.s)).sort((a,b)=>b.y-a.y).map(a=>({y:a.y,qty:+a.s,c:[[],[],[],[],[]]}));
+  t.filter(x=>x.y<q.y-3&&x.l<at(1262)).forEach(x=>{
+   const r=rows.reduce((m,r)=>!m||Math.abs(r.y-x.y)<Math.abs(m.y-x.y)?r:m,null);
+   if(!r||Math.abs(r.y-x.y)>24*k)return;
+   const col=x.l<at(245)?0:x.l<at(307)?1:x.l<at(889)?2:x.l<at(1089)?3:4;r.c[col].push(x)});
+  rows.forEach(r=>{const [tag,,desc,make,part]=r.c.map((c,n)=>c.sort((a,b)=>b.y-a.y||a.l-b.l).map(x=>x.s).join(n==4?'':' '));
+   if(tag.startsWith('='))feeder=tag+(desc?' '+desc:'');
+   else if(tag)items.push({feeder,tag,desc,make,part,qty:r.qty,units:[],wrong:''})});
+ }
+ if(!items.length){
+  $('msg').textContent='Scanned PDF detected. Rendering pages and reading with OCR…';
+  worker=worker||await Tesseract.createWorker('eng');
+  const extracted=[];
+  for(let p=1;p<=doc.numPages;p++){
+   $('msg').textContent=`OCR reading scanned BOM page ${p} of ${doc.numPages}…`;
+   const page=await doc.getPage(p),vp=page.getViewport({scale:2,rotation:90});
+   const canvas=document.createElement('canvas');canvas.width=Math.ceil(vp.width);canvas.height=Math.ceil(vp.height);
+   await page.render({canvasContext:canvas.getContext('2d'),viewport:vp}).promise;
+   const result=await worker.recognize(canvas),raw=result.data.text||'';
+   raw.split(/\\n/).forEach(line=>{
+    const l=line.replace(/[|\\[\\]]/g,' ').replace(/\\s+/g,' ').trim();
+    if(!l)return;
+    if(/^=\\s*WD/i.test(l)){extracted.push(l.replace(/\\s\\d+$/,''));return}
+    const m=l.match(/^([-—~]\\s?[A-Za-z]{1,3}\\d+(?:\\s?,\\s?-\\s?[A-Za-z]{1,3}\\d+)*),?\\s+(.+)$/);
+    if(!m)return;
+    let rest=m[2].replace(/^DOOR\\s+/i,''),qty='';
+    const q=rest.match(/\\s(\\d{1,3})$/);if(q){qty=q[1];rest=rest.slice(0,q.index)}
+    const k=rest.match(/^(.*?)\\s(SCHNEIDER|TEKNIC|NEWTE\\w*|SIEMENS|CAPE|PHOENIX|Woodward|MEANWELL|ANCHOR|REPUTED|GIRISHEGO|CANDS\\S*(?: EQUIVALENT)?)\\s(.+)$/i);
+    if(qty)extracted.push([m[1].replace(/[—~]/g,'-'),k?k[1]:rest,k?k[2]:'',k?k[3]:'',qty].join(' ; '));
+   });
+  }
+  $('review').hidden=false;
+  $('draft').value=extracted.length?extracted.join('\\n'):'= Feeder name\\nTAG ; Material description ; Make ; Part number ; Qty';
+  $('msg').textContent=extracted.length
+   ? `OCR found ${extracted.filter(x=>!x.startsWith('=')).length} possible material rows. Check every field and correct OCR mistakes before tapping Add these lines.`
+   : 'OCR could not reliably separate the table columns. Enter rows as: tag ; material ; make ; part no ; qty.';
+  return;
+ }
+ S.items=items;sel=null;save();S.wrong=[];seen.clear();render();$('msg').textContent=`${items.length} BOM lines loaded. Compare a few with the drawing.`;
+}
+$('pdf').onchange=e=>{const f=e.target.files[0];if(!f)return;if(S.items.some(i=>i.units.length||i.wrong)&&!confirm('Replace the current check? Download the report first.'))return;loadPdf(f).catch(()=>$('msg').textContent='Could not read this PDF.')};
+$('photo').onchange=async e=>{
+ const file=e.target.files[0];if(!file)return;say('Reading the page, please wait…');
+ try{
+  worker=worker||await Tesseract.createWorker('eng');
+  const text=(await worker.recognize(file)).data.text,out=[];
+  text.split('\n').forEach(line=>{
+   const l=line.replace(/[|\[\]]/g,' ').replace(/\s+/g,' ').trim();
+   if(/^=\s*WD/i.test(l))return out.push(l.replace(/\s\d+$/,''));
+   const m=l.match(/^([-—~]\s?[A-Za-z]{1,3}\d+(?:\s?,\s?-\s?[A-Za-z]{1,3}\d+)*),?\s+(.+)$/);if(!m)return;
+   let rest=m[2].replace(/^DOOR\s+/i,''),qty='';const q=rest.match(/\s(\d{1,3})$/);if(q){qty=q[1];rest=rest.slice(0,q.index)}
+   const k=rest.match(/^(.*?)\s(SCHNEIDER|TEKNIC|NEWTE\w?|SIEMENS|CAPE|PHOENIX|Woodward|MEANWELL|ANCHOR|REPUTED|GIRISHEGO|CANDS\S*(?: EQUIVALENT)?)\s(.+)$/i);
+   out.push([m[1].replace(/[—~]/g,'-'),...(k?[k[1],k[2],k[3]]:[rest,'','']),qty].join(' ; '));
+  });
+  $('draft').value=out.length?out.join('\n'):'= Feeder name\n';$('review').hidden=false;
+  say(out.length?'Check every line against the paper, especially part no. and qty.':'No rows recognised. Retake flat, close and well lit, or type the rows.');
+ }catch(err){say('Could not read the photo. Check the internet connection and retake it.')}
+ e.target.value='';
+};
+$('accept').onclick=()=>{
+ let feeder='General',n=0;const bad=[];
+ $('draft').value.split('\n').forEach(l=>{
+  if(l.startsWith('='))return feeder=l.trim();
+  if(!l.trim())return;
+  const [tag,desc,make,part,qty]=l.split(';').map(x=>x.trim());
+  if(!tag||!(+qty>0))return bad.push(l);
+  S.items.push({feeder,tag,desc:desc||'',make:make||'',part:part||'',qty:+qty,units:[],wrong:''});n++});
+ $('draft').value=bad.length?[feeder,...bad].join('\n'):'';$('review').hidden=!bad.length;
+ save();render();say(`${n} lines added.`+(bad.length?` ${bad.length} need a tag and qty.`:' Photograph the next page or start checking.'));
+};
+let scanner,worker,timer;
+async function readLabel(run){
+ if(run!==scanner)return;
+ const v=document.querySelector('#reader video');
+ if(v&&v.videoWidth&&worker&&!ocrBusy){ocrBusy=true;const c=document.createElement('canvas');c.width=Math.min(v.videoWidth,1280);c.height=Math.round(c.width*v.videoHeight/v.videoWidth);c.getContext('2d').drawImage(v,0,0,c.width,c.height);
+  try{const r=await worker.recognize(c);if(run===scanner)see(r.data.words,c.width,c.height)}catch(e){}finally{ocrBusy=false}}
+ timer=setTimeout(()=>readLabel(run),1200);
+}
+$('cam').onclick=async()=>{
+ const btn=$('cam');btn.disabled=true;
+ try{
+  if(scanner){const s=scanner;scanner=null;clearTimeout(timer);await s.stop();$('ar').width=$('ar').height=0;btn.textContent='Start camera'}
+  else{const s=new Html5Qrcode('reader',{formatsToSupport:SCAN_FORMATS, verbose:false});
+   await s.start({facingMode:'environment'},{fps:10,qrbox:{width:260,height:160}},v=>{if(!seen.has(v)){seen.add(v);verify(v)}});
+   scanner=s;btn.textContent='Stop camera';say('Dual scan active: point at a barcode/QR code or hold a printed part number steady for OCR.');
+   try{worker=worker||await Tesseract.createWorker('eng');readLabel(s)}catch(e){say('Label reading unavailable. QR and barcode scanning still works.')}}
+ }catch(e){say('Camera unavailable. Open this page over https and allow camera access.')}
+ btn.disabled=false;
+};
+$('use').onclick=()=>{verify($('code').value);$('code').value=''};
+$('feed').onchange=()=>{sel=null;seen.clear();render()};
+$('add').onclick=()=>{const v=prompt('Feeder, tag, material, make, part no, qty (separate with ;)');if(!v)return;const [feeder,tag,desc,make,part,qty]=v.split(';').map(s=>s.trim());S.items.push({feeder:feeder||'General',tag:tag||'-',desc:desc||'',make:make||'',part:part||'',qty:+qty||1,units:[],wrong:''});save();render()};
+$('csv').onclick=()=>{
+ const h=S.head,rows=[['Date',new Date().toLocaleDateString('en-IN'),'Job',h.job,'Panel',h.panel,'QC engineer',h.eng],['Sr','Feeder','Tag','Material','Make','Part no','BOM qty','Checked qty','Serials','Result','Remark']];
+ S.items.forEach((i,n)=>rows.push([n+1,i.feeder,i.tag,i.desc,i.make,i.part,i.qty,i.units.length,i.units.join(' / '),{ok:'OK',part:'Short',bad:'Mismatch','':'Not checked'}[state(i)],i.wrong]));
+ CHECKS.forEach(c=>rows.push(['Check',c,S.checks[c]||'Not checked']));
+ Object.entries(report()).forEach(([k,v])=>v.forEach(x=>rows.push([k,x])));
+ const a=el('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+rows.map(r=>r.map(v=>`"${String(v??'').replace(/^[=+@-]/,"'$&").replace(/"/g,'""')}"`).join()).join('\n')],{type:'text/csv'}));a.download=`QC_${h.job||'panel'}.csv`;a.click()};
+$('reset').onclick=()=>{if(confirm('Delete this whole check?')){try{localStorage.removeItem(KEY)}catch(e){}location.reload()}};
+['job','panel','eng'].forEach(k=>{$(k).value=S.head[k]||'';$(k).oninput=()=>{S.head[k]=$(k).value;save()}});
+CHECKS.forEach(c=>{const r=el('div','','row'),s=el('select');s.style.flex='0';['Not checked','OK','Not OK'].forEach(o=>s.add(new Option(o)));s.value=S.checks[c]||'Not checked';s.onchange=()=>{S.checks[c]=s.value;save();render()};r.append(s,el('span',c));$('checks').append(r)});
+render();
+</script></body></html>
